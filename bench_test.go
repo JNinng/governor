@@ -15,21 +15,8 @@ import (
 //   - Governor 热路径（Allow/Do/Record/Wait/BatchSize）与读路径（Pressure/Signals）；
 //   - 多实例分片（DoSharded*）——生产多 Governor 部署下的竞争隔离模型。
 //
-// 复现命令：
-//
-//	# 1) 吞吐与分配基线
-//	go test -run '^$' -bench . -benchmem
-//
-//	# 2) 并行度扩展性（ns/op 随 P 上升而退化 = 锁竞争代价）
-//	go test -run '^$' -bench 'Do|Allow|Record' -benchmem -cpu 1,4,28
-//
-//	# 3) 锁竞争画像（等待时间按调用点聚合）
-//	go test -run '^$' -bench 'Parallel' -benchtime 2s -mutexprofile mutex.out
-//	go tool pprof -top -nodecount 15 mutex.out
-//
-//	# 4) CPU 热点
-//	go test -run '^$' -bench 'DoLatency' -benchtime 2s -cpuprofile cpu.out
-//	go tool pprof -top -nodecount 20 cpu.out
+// 复现命令（基线 / 并行度扩展 / 锁竞争画像 / CPU 热点四组）
+// 见 README「性能与并发模型」。
 //
 // 注意：基准使用真实系统时钟与默认随机源；压测机与生产机的 time.Now、
 // 调度器行为可能不同（Windows/Linux 差异最大），结论以相对比例为准。
@@ -129,7 +116,7 @@ func BenchmarkRejectionPressureParallel(b *testing.B) {
 
 // ---- Governor 决策热路径 ----
 
-// AllowNoSignals 隔离 Governor 自身开销（g.mu×2 + rand + 指标），
+// AllowNoSignals 隔离 Governor 自身开销（g.mu×1：α 与随机数同一临界区 + rand + 指标），
 // 与 AllowLatency 相减即得信号聚合的边际成本。
 func BenchmarkAllowNoSignalsParallel(b *testing.B) {
 	g := benchGovernor(b)

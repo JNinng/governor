@@ -1,6 +1,7 @@
 // 业务场景示例：商品页 BFF 调用用户服务取昵称——晚高峰用户服务过载，
 // 响应从 80ms 劣化到 500ms；governor 感知劣化逐步加压，
 // 被抑制的请求在发出前被本地丢弃，业务回本地缓存兜底。
+// 运行：go run ./example/bff
 package main
 
 import (

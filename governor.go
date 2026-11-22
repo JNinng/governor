@@ -96,7 +96,7 @@ func New(opts ...Option) (*Governor, error) {
 
 // Update 在运行时更新调节参数（敏感度 C、探测比例、批次上下限、基准等待）。
 // 原子生效：任一 option 报错、校验失败或试图变更结构性字段
-// （信号集合、分类器、时钟、Meter、Logger、指标前缀、随机源）时，
+// （信号集合、分类器、时钟、Meter、Logger、指标前缀、跃迁回调、随机源）时，
 // 当前配置保持不变并返回错误。
 func (g *Governor) Update(opts ...Option) error {
 	old := g.cfg.Load()
@@ -149,12 +149,11 @@ func (g *Governor) Allow() *Decision {
 }
 
 // Wait 是策略三（延迟执行）：按 T_base × α 休眠后返回反馈令牌。
-// 延迟而不丢弃——没有任何请求被丢，只是延后发出；不是失败后的退避重试（ADR-0002）。
+// 延迟而不丢弃——没有请求被丢，只是延后发出；不是失败后的退避重试（ADR-0002）。
 // ctx 在调用时已取消/超时的，跳过睡眠直接返回令牌。
-// wait 生效/解除跃迁（与 α 路径对称的低频事件）在此检测：锁内判定归因，
-// 锁外记 INFO 跃迁日志并派发 OnTransition 回调。跃迁反映等待配置的状态
-// （首次非零 / 归零），与该次调用是否实际发生睡眠无关（如 ctx 已取消时
-// 跳过睡眠，事件照发）。
+// wait 生效/解除跃迁在此检测：锁内判定归因，锁外记 INFO 跃迁日志并派发
+// OnTransition 回调。跃迁反映等待配置的状态（首次非零/归零），与本次是否
+// 实际发生睡眠无关——ctx 已取消时跳过睡眠，事件照发。
 func (g *Governor) Wait(ctx context.Context) *Decision {
 	cfg := g.cfg.Load()
 	alpha := g.currentAlpha()
@@ -166,8 +165,7 @@ func (g *Governor) Wait(ctx context.Context) *Decision {
 		g.lastWait = wait
 		g.metrics.waitSeconds.Record(ctx, seconds(wait))
 	}
-	// wait 跃迁检测：首次非零 engaged、归零 released；其余变化仍为 DEBUG
-	// 逐次明细，不进跃迁与回调。
+	// 其余变化不进跃迁与回调，仍为 DEBUG 逐次明细。
 	var tr Transition
 	hasTr := false
 	switch {

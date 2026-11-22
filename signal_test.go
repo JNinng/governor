@@ -169,7 +169,7 @@ func TestLatencySignalHungerUsesNow(t *testing.T) {
 }
 
 func TestRejectionSignalPressureIsReadOnly(t *testing.T) {
-	// Pressure 只读：重复调用及饥饿期调用不得改变内部状态（含沿用值）。
+	// Pressure 幂等：重复调用与饥饿期调用的返回值不变（含沿用值）。
 	sig, _ := NewRejectionSignal()
 	for i := 0; i < 5; i++ {
 		sig.Observe(t0.Add(time.Duration(i)*time.Second), OutcomeFailure, 0)

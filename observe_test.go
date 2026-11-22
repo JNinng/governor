@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-// ---- 测试替身：真实 provider 上的 Meter（otel 同步仪表接口密封，无法自造假仪表）----
+// ---- 测试替身：真实 provider 上的 Meter（仪表值须经真实 provider + Reader 采集断言）----
 
 func newTestMeter(t *testing.T) (metric.Meter, *sdkmetric.ManualReader) {
 	t.Helper()

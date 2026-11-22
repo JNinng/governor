@@ -128,11 +128,11 @@ func (s *RejectionSignal) Observe(now time.Time, outcome Outcome, _ time.Duratio
 	if outcome == OutcomeSuccess {
 		b.success++
 	}
-	// 在采样点同步更新 last，使 Pressure 成为纯读（无样本窗口沿用该值）。
+	// 在采样点同步更新 last，无样本窗口沿用该值，Pressure 无须回写。
 	s.last = s.pressureLocked()
 }
 
-// Pressure 实现 Signal（只读，不修改任何状态）。
+// Pressure 实现 Signal（不喂入样本、不改沿用值；过期桶在此惰性清理）。
 func (s *RejectionSignal) Pressure(now time.Time) float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()

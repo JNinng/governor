@@ -424,7 +424,7 @@ func TestConcurrentRequests(t *testing.T) {
 // ---- 指标前缀与碰撞检测 ----
 
 // recordingMeter 包装真实 Meter 并记录创建的仪表名，验证前缀生成
-// （otel 同步仪表接口密封，无法自造假仪表，故委托真实 provider）。
+// （仪表值须经真实 provider + Reader 采集断言，故委托真实 provider）。
 type recordingMeter struct {
 	metric.Meter
 	mu    sync.Mutex

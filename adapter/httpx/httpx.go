@@ -1,38 +1,12 @@
 // Package httpx 提供标准库 net/http 的传输层适配器：一个实现 http.RoundTripper
 // 的包装，按 host 自动创建并复用 Governor，自动完成决策与反馈（成败 + 耗时）。
 //
-// 语义（纯包装层，不改 Do/Allow 契约）：
-//   - 命中抑制时 RoundTrip 直接返回 governor.ErrSuppressed，请求不会发往远端；
-//     http.Client 会把错误包装为 *url.Error，调用方以 errors.Is 判别后降级；
-//   - 放行的请求结束后自动 Record：结局由分类器归一（默认网络错误与 429/5xx 为失败、
-//     调用方取消为忽略、其余为成功），耗时自 Allow 起算，与 Do 一致；
-//   - 请求级旁路：ctx 带 WithoutSuppression 标记的请求完全绕过抑制与反馈，
-//     不做 Allow 判定（不会 ErrSuppressed）、不 Record（不进任何统计），
-//     适用于 health check 等不参与抑制的调用；
-//   - 信号集合中的 governor.ConcurrencySignal 由适配器自动配对计数：
-//     放行后 Enter、Record 后 Leave，本地丢弃不计入（同 desc.md §3.1），
-//     旁路请求不参与；
-//   - 信号集合中的 governor.DirectiveSignal 由适配器自动喂入：响应携带
-//     Retry-After 头（延迟秒数或 HTTP 日期）时解析为等待时长并 Feed，
-//     头缺失或不可解析时不喂。
-//
-// 口径边界：成败记录止步于 RoundTrip——响应体读取阶段的失败（截断、解码错误）
-// 发生在 Record 之后，不进反馈；需要体级成败口径的业务改用 governor.Do / 两段式。
-// http.Client 的重定向每一跳独立判定与记录，链路中途被抑制表现为包装了
-// ErrSuppressed 的 *url.Error。
-//
-// 边界：host→Governor 注册表持有在 Transport 实例内，非包级全局；Transport 可独立
-// 构造与丢弃，Governor 仍可脱离适配器单独构造与使用。
-//
-// 用法：
-//
-//	tr, err := httpx.New(nil) // nil 时底层用 http.DefaultTransport
-//	if err != nil { ... }
-//	client := &http.Client{Transport: tr}
-//	resp, err := client.Get(url)
-//	if errors.Is(err, governor.ErrSuppressed) {
-//	    return fallback, nil // 过载被本地丢弃：在此降级
-//	}
+// 语义（纯包装层，不改 Do/Allow 契约）：命中抑制时 RoundTrip 直接返回
+// governor.ErrSuppressed（请求未发往远端，http.Client 包装为 *url.Error），调用方
+// 以 errors.Is 判别后降级；WithoutSuppression 请求级旁路；ConcurrencySignal /
+// DirectiveSignal 自动接线（在途配对计数、Retry-After 喂入）；默认结局分类经
+// WithClassifier 整体替换。
+// 完整语义、口径边界与用法见仓库 README「HTTP（RoundTripper）」一节。
 package httpx
 
 import (

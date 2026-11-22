@@ -20,10 +20,9 @@ import (
 
 func main() {
 	// 以 Info 级别阈值接入 slog：只显示状态跃迁（WARN suppression started /
-	// INFO suppression stopped），DEBUG 级调整明细静默。
-	// http 路径不使用 Wait，无 wait engaged/released 跃迁。
-	// 不传 WithLogger 时缺省为静默（discard），指标缺省跟随全局 MeterProvider
-	// （未配置即 noop），均零开销。
+	// INFO suppression stopped），DEBUG 级调整明细静默；http 路径不使用 Wait，
+	// 无 wait engaged/released 跃迁。不传 WithLogger 时缺省为静默（discard），
+	// 指标缺省跟随全局 MeterProvider（未配置即 noop），均零开销。
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	// 内置"过载服务"：固定响应 250ms

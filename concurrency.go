@@ -9,7 +9,7 @@ import (
 // 感知层：在途请求数 / 队列深度信号。
 // Signal 接口没有"操作开始"事件（Observe 只在 Record 完成时触发，Allow/Begin
 // 不通知信号），统计不出"在途"，故本类型在 Signal 三方法之外另暴露 Enter/Leave
-// 显式计数；为 Signal 加开始通知属碰契约，不做。
+// 显式计数；为 Signal 加开始通知属接口破坏性变更，不做。
 
 const defaultConcurrencyTarget = 100
 
@@ -26,8 +26,7 @@ const defaultConcurrencyTarget = 100
 //   - 队列深度：业务在入队处 Enter、出队/完成处 Leave。
 //
 // 未配对的 Leave 钳制在 0；未配对的 Enter 会永久抬高压力（泄漏），
-// Enter/Leave 务必成对。Observe 为空实现——计数只由 Enter/Leave 驱动，
-// Record 反馈不改变它。
+// Enter/Leave 务必成对。
 type ConcurrencySignal struct {
 	target float64
 	n      atomic.Int64

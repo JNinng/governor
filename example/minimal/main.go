@@ -1,5 +1,6 @@
 // 最小可运行示例：模拟下游在第 6 次请求后开始过载（响应 300ms），
 // 观察 α 爬升、概率丢弃与业务降级。README「快速上手」内嵌同一段代码。
+// 运行：go run ./example/minimal
 package main
 
 import (

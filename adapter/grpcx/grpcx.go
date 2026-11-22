@@ -1,46 +1,14 @@
 // Package grpcx 提供 gRPC client 的传输层适配器：Unary / Stream client interceptor，
 // 按 ClientConn target 自动创建并复用 Governor，自动完成决策与反馈（成败 + 耗时）。
 //
-// 本包是独立 Go module：核心库不引入 grpc-go（埋点侧仅依赖 otel 指标 API
-// 与 slog），仅使用本适配器的用户自行引入 google.golang.org/grpc。
+// 本包是独立 Go module：核心库不引入 grpc-go（埋点侧仅依赖 otel 指标 API 与 slog），
+// 仅使用本适配器的用户自行引入 google.golang.org/grpc。
 //
-// 语义（纯包装层，不改 Allow 契约）：
-//   - 命中抑制时 RPC 直接返回 governor.ErrSuppressed（未发往远端），
-//     调用方以 errors.Is 判别后降级；
-//   - unary：一次调用为一操作，invoker 返回后自动 Record；
-//   - stream：建流成功即放行，以流结束为一操作——RecvMsg 返回 io.EOF 记成功，
-//     其余错误（含 SendMsg 因传输写失败返回的 io.EOF，grpc 契约允许）按分类记录；
-//     业务未读完流即弃用则不记录（与两段式不 Record 同语义）；
-//   - 请求级旁路：ctx 带 WithoutSuppression 标记的调用完全绕过抑制与反馈；
-//   - 信号集合中的 governor.ConcurrencySignal 由拦截器自动配对计数：
-//     放行后 Enter、调用返回 / 流结束后 Leave，本地丢弃不计入（同 desc.md §3.1），
-//     旁路调用不参与；stream 以流结束为离开点，未读完即弃用的流不会离开，
-//     计数持续抬升——须保证流被读完或以错误终结；
-//   - 信号集合中的 governor.DirectiveSignal 由拦截器自动喂入：状态错误携带
-//     RetryInfo detail（google.golang.org/genproto/.../errdetails）时解析出
-//     等待指令并 Feed，无 detail 时不喂。
-//
-// 默认结局分类：ResourceExhausted / Unavailable（429/503 的等价码）与
-// DeadlineExceeded（超时 ≈ 下游变慢）记为失败；Canceled（调用方取消）不计入；
-// 其余错误码不计入（多与业务语义相关而非过载）。经 WithClassifier 整体替换。
-//
-// 边界：target→Governor 注册表持有在 Interceptor 实例内，非包级全局；Interceptor
-// 可独立构造与丢弃，Governor 仍可脱离适配器单独构造与使用。同一 target 的多个
-// ClientConn 共享一个 Governor（一个下游一个实例）。
-//
-// 用法：
-//
-//	ix, err := grpcx.New()
-//	if err != nil { ... }
-//	conn, err := grpc.NewClient(target,
-//	    grpc.WithTransportCredentials(insecure.NewCredentials()),
-//	    grpc.WithChainUnaryInterceptor(ix.Unary()),
-//	    grpc.WithChainStreamInterceptor(ix.Stream()),
-//	)
-//	err = conn.Invoke(ctx, method, req, reply)
-//	if errors.Is(err, governor.ErrSuppressed) {
-//	    return fallback, nil // 过载被本地丢弃：在此降级
-//	}
+// 语义（纯包装层，不改 Allow 契约）：命中抑制时 RPC 直接返回 governor.ErrSuppressed
+// （未发往远端），调用方以 errors.Is 判别后降级；unary 以一次调用为一操作，stream 以
+// 流结束为一操作；WithoutSuppression 请求级旁路；ConcurrencySignal / DirectiveSignal
+// 自动接线（在途配对计数、RetryInfo 喂入）；默认结局分类经 WithClassifier 整体替换。
+// 完整语义、在途计数口径与用法见仓库 README「gRPC（client interceptor）」一节。
 package grpcx
 
 import (
@@ -160,7 +128,7 @@ func (ix *Interceptor) Stream() grpc.StreamClientInterceptor {
 		return &recordingStream{
 			ClientStream: cs,
 			finish: func(done error, fromRecv bool) {
-				// 流结束 = 在途离开；未读完即弃用的流不经过此处（见包文档）。
+				// 流结束 = 在途离开；未读完即弃用的流不经过此处（口径见 Stream 与 README）。
 				for _, cs2 := range h.conc {
 					cs2.Leave()
 				}

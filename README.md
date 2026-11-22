@@ -1,6 +1,6 @@
 # governor
 
-通用客户端自适应流控库（Go）。感知远端反馈（拒绝计数、响应时长）计算压力指数 S，
+通用客户端自适应流控库（Go）。感知拒绝、延迟、在途、指令等反馈信号计算压力指数 S，
 输出连续、概率式的抑制因子 α，再翻译为丢弃、缩批、延迟三种控制动作。
 
 它是流量调节器，不是熔断器：没有全开/全关状态机，抑制强度连续可调；探测开启时
@@ -272,7 +272,7 @@ time=...level=INFO  msg="governor: suppression stopped (alpha reached 0)" pressu
 丢弃了，业务应在此返回降级响应。深度抑制期间，探测放行（默认 2%）仍会持续
 发出真实请求，远端恢复后 α 自动回落，放行率随之恢复，不需要人工干预。
 
-### 两种信号与多信号合成
+### 信号与多信号合成
 
 从反馈到抑制的完整公式链（推导与特性分析见 [desc.md](docs/desc.md) §3）：
 
@@ -328,8 +328,8 @@ defer conc.Leave()
 
 在途请求数口径：放行后 `Enter`、完成后 `Leave`，本地丢弃不计入（同 desc.md §3.1）。
 经[传输层适配器](#传输层适配器)使用时由适配器**自动配对**——信号集合中的
-`ConcurrencySignal` 无需业务干预；流式 RPC 以流结束为离开点，未读完即弃用的流
-不会离开（计数持续抬升），须保证流被读完或以错误终结。计数不随时间衰减，
+`ConcurrencySignal` 无需业务干预（流式 RPC 的离开点口径见
+[gRPC 适配器](#grpcclient-interceptor)）。计数不随时间衰减，
 未配对的 `Enter` 会永久抬高压力，务必配对。
 
 ### 服务端指令信号（DirectiveSignal）
@@ -380,7 +380,7 @@ json.NewEncoder(w).Encode(snap)
 （构造期固定，`Update` 拒绝更换），无需解析日志文本。跃迁在锁内判定、**锁外同步
 派发**——回调慢只拖慢触发它的那次调用，不阻塞其他请求，但仍须快速返回；
 panic 一律 recover。只推跃迁（低频），DEBUG 级 wait/batch 逐次变化不进回调；
-并发触发时回调间不保证全局到达顺序（锁内日志有序），顺序以事件的 From/To 为准。
+并发触发时回调间不保证全局到达顺序，顺序以事件的 From/To 为准。
 
 ```go
 g, _ := governor.New(
@@ -530,7 +530,7 @@ for key, snaps := range grp.Signals() { // 聚合信号快照：map[key][]Signal
 
 ### HTTP（RoundTripper）
 
-`adapter/httpx`（`governorhttp`），仅依赖标准库与核心包，随核心模块分发：
+`adapter/httpx`（`governorhttp`），无新增第三方依赖，随核心模块分发：
 
 ```go
 import governorhttp "github.com/jninng/governor/adapter/httpx"
@@ -553,7 +553,8 @@ req = req.WithContext(governorhttp.WithoutSuppression(ctx))
 （host 中的 `.`、`:` 等字符替换为 `_`）。信号工厂、分类器、C、探测比例、前缀与
 Meter 均可经 option 调整；`Governor(host)` 可取实例查询只读状态。
 信号集合中的 `ConcurrencySignal` / `DirectiveSignal` 自动接线：前者放行后 `Enter`、
-`Record` 后 `Leave`，后者遇 `Retry-After` 头自动喂入（延迟秒数与 HTTP 日期两种形式）。
+`Record` 后 `Leave`，本地丢弃与旁路请求不参与在途计数；后者遇 `Retry-After` 头自动
+喂入（延迟秒数与 HTTP 日期两种形式）。
 
 两点口径说明：成败记录止步于 RoundTrip，响应体读取阶段的失败（截断、解码错误）
 不进反馈，需要体级成败口径的业务改用 `governor.Do`/两段式；http.Client 的重定向
@@ -590,8 +591,11 @@ unary 以一次调用为一操作；stream 以流结束为一操作——`RecvMs
 （429/503 与超时的等价码），`Canceled` 及其余错误码不计入（多与业务语义相关而非
 过载），可经 `WithClassifier` 整体替换。option 与 HTTP 适配器一致；不同 target
 规整后前缀碰撞同样会在创建时报错。
+请求级旁路：`WithoutSuppression(ctx)` 标记的调用完全绕过抑制与反馈（不判定、不记录）。
 信号集合中的 `ConcurrencySignal` / `DirectiveSignal` 自动接线：前者放行后 `Enter`、
-调用返回 / 流结束后 `Leave`，后者遇状态错误的 `RetryInfo` detail 自动喂入。
+调用返回 / 流结束后 `Leave`，本地丢弃与旁路调用不参与在途计数；stream 以流结束为
+离开点，未读完即弃用的流不会离开、计数持续抬升——须保证流被读完或以错误终结。
+后者遇状态错误的 `RetryInfo` detail 自动喂入。
 
 ## 埋点（OpenTelemetry 指标 + slog 日志）
 
@@ -639,8 +643,23 @@ governor.New(governor.WithSignals(lat))
 - **天然分片**：一个下游目标一个实例，锁不跨实例；多目标部署时竞争随
   实例数摊薄，无需额外协调。
 - **开销定位**：控制路径是纯内存计算，成本远低于其保护的远端调用；
-  量级与扩展性请在目标平台实测，[bench_test.go](bench_test.go) 头部有
-  基线、并行度扩展、锁竞争（mutex profile）、CPU 热点四组命令。
+  量级与扩展性请在目标平台实测（[bench_test.go](bench_test.go)），复现命令四组：
+
+  ```bash
+  # 1) 吞吐与分配基线
+  go test -run '^$' -bench . -benchmem
+
+  # 2) 并行度扩展性（ns/op 随 P 上升而退化 = 锁竞争代价）
+  go test -run '^$' -bench 'Do|Allow|Record' -benchmem -cpu 1,4,28
+
+  # 3) 锁竞争画像（等待时间按调用点聚合）
+  go test -run '^$' -bench 'Parallel' -benchtime 2s -mutexprofile mutex.out
+  go tool pprof -top -nodecount 15 mutex.out
+
+  # 4) CPU 热点
+  go test -run '^$' -bench 'DoLatency' -benchtime 2s -cpuprofile cpu.out
+  go tool pprof -top -nodecount 20 cpu.out
+  ```
 
 ## 能力边界（ADR-0002）
 

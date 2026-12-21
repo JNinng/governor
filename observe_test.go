@@ -2,11 +2,14 @@ package governor
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -106,6 +109,15 @@ func sumOf(t *testing.T, rm metricdata.ResourceMetrics, name string) int64 {
 	return total
 }
 
+// sumOrZero 取累计和；指标尚无数据点时返回 0。
+func sumOrZero(t *testing.T, rm metricdata.ResourceMetrics, name string) int64 {
+	t.Helper()
+	if _, ok := findMetric(rm, name); !ok {
+		return 0
+	}
+	return sumOf(t, rm, name)
+}
+
 func gaugeOf(t *testing.T, rm metricdata.ResourceMetrics, name string) float64 {
 	t.Helper()
 	m, ok := findMetric(rm, name)
@@ -136,6 +148,26 @@ func histogramOf(t *testing.T, rm metricdata.ResourceMetrics, name string) metri
 		t.Fatalf("指标 %s 无数据点", name)
 	}
 	return h.DataPoints[0]
+}
+
+// gaugeWithAttr 返回指定属性值对应的 gauge 值。
+func gaugeWithAttr(t *testing.T, rm metricdata.ResourceMetrics, name, key, want string) float64 {
+	t.Helper()
+	m, ok := findMetric(rm, name)
+	if !ok {
+		t.Fatalf("指标 %s 未采集到", name)
+	}
+	g, ok := m.Data.(metricdata.Gauge[float64])
+	if !ok {
+		t.Fatalf("指标 %s 不是 Float64 Gauge", name)
+	}
+	for _, dp := range g.DataPoints {
+		if v, ok := dp.Attributes.Value(attribute.Key(key)); ok && v.AsString() == want {
+			return dp.Value
+		}
+	}
+	t.Fatalf("指标 %s 缺少 %s=%q 的数据点", name, key, want)
+	return 0
 }
 
 // ---- 日志测试替身：捕获全部记录的 slog.Handler（不做级别过滤）----
@@ -191,10 +223,12 @@ func TestMetricNames(t *testing.T) {
 		created[name] = true
 	}
 	for _, name := range []string{
-		"governor_pressure", "governor_suppression",
+		"governor_pressure", "governor_suppression", "governor_signal_pressure",
 		"governor_decisions_allow_total", "governor_decisions_drop_total",
-		"governor_decisions_probe_total", "governor_batch_size",
-		"governor_wait_seconds", "governor_operations_seconds",
+		"governor_decisions_probe_total", "governor_probe_success_total",
+		"governor_probe_failure_total", "governor_operations_ignored_total",
+		"governor_batch_size", "governor_wait_seconds", "governor_waits_seconds",
+		"governor_waits_canceled_total", "governor_operations_seconds",
 	} {
 		if !created[name] {
 			t.Errorf("缺少默认前缀指标 %s", name)
@@ -217,6 +251,18 @@ func TestMetricPrefix(t *testing.T) {
 	if created["governor_pressure"] {
 		t.Fatal("不应再创建默认前缀指标")
 	}
+}
+
+// cancelClock 在 Sleep 中推进 elapsed 并取消 ctx，模拟等待被取消截断。
+type cancelClock struct {
+	*fakeClock
+	cancel  context.CancelFunc
+	elapsed time.Duration
+}
+
+func (c *cancelClock) Sleep(context.Context, time.Duration) {
+	c.advance(c.elapsed)
+	c.cancel()
 }
 
 // ---- 决策计数（枚举拆名，无 label）----
@@ -282,6 +328,259 @@ func TestStateGaugesAndHistogram(t *testing.T) {
 	if dp.Count != 1 || dp.Sum != 0.15 {
 		t.Fatalf("操作耗时直方图 = count %d / sum %v, want 1 / 0.15", dp.Count, dp.Sum)
 	}
+}
+
+// ---- 每信号压力 gauge（signal 属性）----
+
+func TestSignalPressureGauge(t *testing.T) {
+	m, r := newTestMeter(t)
+	clk := newFakeClock()
+	lat, _ := NewLatencySignal(WithLatencyTarget(100*time.Millisecond), WithLatencyBeta(0.5))
+	conc, _ := NewConcurrencySignal(WithConcurrencyTarget(100))
+	zero := &stubSignal{name: "custom.signal"}
+	g, _ := New(WithMeter(m), WithClock(clk), WithSignals(lat, conc, zero))
+
+	for i := 0; i < 200; i++ {
+		conc.Enter()
+	}
+	dec := g.Begin()
+	clk.advance(150 * time.Millisecond)
+	dec.Record(nil)
+
+	rm := collectMetrics(t, r)
+	tests := []struct {
+		name   string
+		signal string
+		want   float64
+	}{
+		{"延迟信号", "latency", 0.5},
+		{"并发信号", "concurrency", 1},
+		{"零压力信号保留原始名称", "custom.signal", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := gaugeWithAttr(t, rm, "governor_signal_pressure", "signal", tt.signal)
+			if !almostEqual(got, tt.want) {
+				t.Fatalf("signal_pressure[%s] = %v, want %v", tt.signal, got, tt.want)
+			}
+		})
+	}
+}
+
+// ---- Wait 实际等待分布 ----
+
+func TestWaitsSecondsHistogram(t *testing.T) {
+	t.Run("无压力_记录0", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		g, _ := New(WithMeter(m), WithClock(clk))
+		g.Wait(context.Background())
+
+		dp := histogramOf(t, collectMetrics(t, r), "governor_waits_seconds")
+		if dp.Count != 1 || dp.Sum != 0 {
+			t.Fatalf("waits_seconds = count %d / sum %v, want 1 / 0", dp.Count, dp.Sum)
+		}
+	})
+
+	t.Run("有压力_记录实际等待", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(100*time.Millisecond), WithLatencyBeta(0.5))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig), WithBaseWait(200*time.Millisecond))
+		dec := g.Begin()
+		clk.advance(200 * time.Millisecond)
+		dec.Record(nil) // S=1 → α=0.5 → wait=100ms
+		g.Wait(context.Background())
+
+		dp := histogramOf(t, collectMetrics(t, r), "governor_waits_seconds")
+		if dp.Count != 1 || math.Abs(dp.Sum-0.1) > 1e-12 {
+			t.Fatalf("waits_seconds = count %d / sum %v, want 1 / 0.1", dp.Count, dp.Sum)
+		}
+	})
+
+	t.Run("等待中取消_记录截断实际等待", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := &cancelClock{fakeClock: newFakeClock(), elapsed: 40 * time.Millisecond}
+		sig, _ := NewLatencySignal(WithLatencyTarget(100*time.Millisecond), WithLatencyBeta(0.5))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig), WithBaseWait(200*time.Millisecond))
+		dec := g.Begin()
+		clk.advance(200 * time.Millisecond)
+		dec.Record(nil) // 配置等待 100ms
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		clk.cancel = cancel
+		g.Wait(ctx) // Sleep 40ms 后被取消截断
+
+		dp := histogramOf(t, collectMetrics(t, r), "governor_waits_seconds")
+		if dp.Count != 1 || math.Abs(dp.Sum-0.04) > 1e-12 {
+			t.Fatalf("waits_seconds = count %d / sum %v, want 1 / 0.04", dp.Count, dp.Sum)
+		}
+	})
+}
+
+// ---- Wait 取消计数 ----
+
+func TestWaitsCanceledCounter(t *testing.T) {
+	t.Run("正常等待_不计数", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		g, _ := New(WithMeter(m), WithClock(clk))
+		g.Wait(context.Background())
+
+		if got := sumOrZero(t, collectMetrics(t, r), "governor_waits_canceled_total"); got != 0 {
+			t.Fatalf("waits_canceled_total = %v, want 0", got)
+		}
+	})
+
+	t.Run("等待中取消_计数", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := &cancelClock{fakeClock: newFakeClock(), elapsed: 40 * time.Millisecond}
+		sig, _ := NewLatencySignal(WithLatencyTarget(100*time.Millisecond), WithLatencyBeta(0.5))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig), WithBaseWait(200*time.Millisecond))
+		dec := g.Begin()
+		clk.advance(200 * time.Millisecond)
+		dec.Record(nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		clk.cancel = cancel
+		g.Wait(ctx)
+
+		if got := sumOf(t, collectMetrics(t, r), "governor_waits_canceled_total"); got != 1 {
+			t.Fatalf("waits_canceled_total = %v, want 1", got)
+		}
+	})
+
+	t.Run("调用前已取消_跳过睡眠并计数", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(100*time.Millisecond), WithLatencyBeta(0.5))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig), WithBaseWait(200*time.Millisecond))
+		dec := g.Begin()
+		clk.advance(200 * time.Millisecond)
+		dec.Record(nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		g.Wait(ctx)
+
+		if got := sumOf(t, collectMetrics(t, r), "governor_waits_canceled_total"); got != 1 {
+			t.Fatalf("waits_canceled_total = %v, want 1", got)
+		}
+		if got := clk.lastSleep(); got != -1 {
+			t.Fatalf("已取消 ctx 不应调用 Sleep, got %v", got)
+		}
+	})
+}
+
+// ---- 探测成败计数 ----
+
+func TestProbeOutcomeCounters(t *testing.T) {
+	setup := func(t *testing.T, opts ...Option) (*Decision, *sdkmetric.ManualReader) {
+		t.Helper()
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(time.Millisecond))
+		base := []Option{
+			WithMeter(m), WithClock(clk), WithSignals(sig),
+			withRandSource(float64s(0, 0)),
+		}
+		g, _ := New(append(base, opts...)...)
+		dec := g.Begin()
+		clk.advance(time.Second)
+		dec.Record(nil)
+		probe := g.Allow()
+		if !probe.Probe() {
+			t.Fatal("期望探测放行")
+		}
+		return probe, r
+	}
+
+	t.Run("探测成功_计成功", func(t *testing.T) {
+		probe, r := setup(t)
+		probe.Record(nil)
+		if got := sumOf(t, collectMetrics(t, r), "governor_probe_success_total"); got != 1 {
+			t.Fatalf("probe_success_total = %v, want 1", got)
+		}
+	})
+
+	t.Run("探测失败_计失败", func(t *testing.T) {
+		probe, r := setup(t)
+		probe.Record(errors.New("downstream error"))
+		if got := sumOf(t, collectMetrics(t, r), "governor_probe_failure_total"); got != 1 {
+			t.Fatalf("probe_failure_total = %v, want 1", got)
+		}
+	})
+
+	t.Run("探测忽略_不计成败", func(t *testing.T) {
+		sentinel := errors.New("caller canceled")
+		probe, r := setup(t, WithClassifier(func(err error) Outcome {
+			if errors.Is(err, sentinel) {
+				return OutcomeIgnore
+			}
+			if err == nil {
+				return OutcomeSuccess
+			}
+			return OutcomeFailure
+		}))
+		probe.Record(sentinel)
+		rm := collectMetrics(t, r)
+		if got := sumOrZero(t, rm, "governor_probe_success_total"); got != 0 {
+			t.Fatalf("probe_success_total = %v, want 0", got)
+		}
+		if got := sumOrZero(t, rm, "governor_probe_failure_total"); got != 0 {
+			t.Fatalf("probe_failure_total = %v, want 0", got)
+		}
+	})
+}
+
+// ---- Ignore 口径计数 ----
+
+func TestOperationsIgnoredCounter(t *testing.T) {
+	t.Run("Ignore结局_计数", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(time.Second))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig),
+			WithClassifier(func(error) Outcome { return OutcomeIgnore }))
+		dec := g.Begin()
+		clk.advance(100 * time.Millisecond)
+		dec.Record(errors.New("caller canceled"))
+
+		if got := sumOf(t, collectMetrics(t, r), "governor_operations_ignored_total"); got != 1 {
+			t.Fatalf("operations_ignored_total = %v, want 1", got)
+		}
+	})
+
+	t.Run("正常成功_不计数", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(time.Second))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig))
+		dec := g.Begin()
+		clk.advance(100 * time.Millisecond)
+		dec.Record(nil)
+
+		if got := sumOrZero(t, collectMetrics(t, r), "governor_operations_ignored_total"); got != 0 {
+			t.Fatalf("operations_ignored_total = %v, want 0", got)
+		}
+	})
+
+	t.Run("Ignore结局_不计操作耗时", func(t *testing.T) {
+		m, r := newTestMeter(t)
+		clk := newFakeClock()
+		sig, _ := NewLatencySignal(WithLatencyTarget(time.Second))
+		g, _ := New(WithMeter(m), WithClock(clk), WithSignals(sig),
+			WithClassifier(func(error) Outcome { return OutcomeIgnore }))
+		dec := g.Begin()
+		clk.advance(100 * time.Millisecond)
+		dec.Record(errors.New("caller canceled"))
+
+		if _, ok := findMetric(collectMetrics(t, r), "governor_operations_seconds"); ok {
+			t.Fatal("Ignore 结局不应记录 operations_seconds")
+		}
+	})
 }
 
 // ---- 日志跃迁（热路径不落日志，仅状态跃迁）----

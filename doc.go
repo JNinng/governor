@@ -40,5 +40,6 @@
 // 指标依赖 go.opentelemetry.io/otel/metric：WithMeter 注入 metric.Meter
 // （缺省取全局 MeterProvider——未配置即 noop 静默，首次 otel.SetMeterProvider
 // 后已建实例自动接入）；WithLogger 注入 *slog.Logger（缺省
-// discard，默认静默）。指标无属性 label、枚举拆名，多实例用 WithMetricPrefix 区分。
+// discard，默认静默）。除每信号压力 gauge 的 signal 属性外，指标不带属性 label、
+// 枚举拆名，多实例用 WithMetricPrefix 区分。
 package governor

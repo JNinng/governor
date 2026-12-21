@@ -21,6 +21,9 @@
 |---|---|---|---|
 | `WithSensitivity`（C） | 1.0 | > 0 | α=S/(S+C) 的双曲饱和曲线在 S=0 处斜率为 1/C。调大：抑制更保守（S=C 才丢一半）；调小：小压力即强抑制 |
 
+公共指标：`_pressure`（合成压力 S）、`_suppression`（抑制因子 α）、`_signal_pressure`
+（每信号压力 S，单个 gauge 经 `signal` 属性区分，属性值取自 `Signal.Name()`）。
+
 跃迁日志（所有策略共用，由反馈路径 `Decision.Record` 触发）：
 
 | 事件 | 级别 | 消息 | 归因字段 |
@@ -86,6 +89,9 @@ dec.Record(err)
 | `_decisions_allow_total` | counter | 正常放行（与 probe 互斥不叠加） |
 | `_decisions_drop_total` | counter | 本地丢弃 |
 | `_decisions_probe_total` | counter | 探测放行 |
+| `_probe_success_total` | counter | 探测放行后的操作成功 |
+| `_probe_failure_total` | counter | 探测放行后的操作失败 |
+| `_operations_ignored_total` | counter | 被分类器归为 `OutcomeIgnore` 的放行决策（不计入 `_operations_seconds`） |
 | `_operations_seconds` | histogram | 实际发往远端的操作耗时（`OutcomeIgnore` 不计入） |
 
 热路径只打指标，不落日志；日志仅上表所列公共跃迁。
@@ -169,7 +175,9 @@ for {
 
 | 名称 | 类型 | 含义 |
 |---|---|---|
-| `_wait_seconds` | gauge | 当前等待时长（秒） |
+| `_wait_seconds` | gauge | 当前配置等待时长（秒；值不变不更新） |
+| `_waits_seconds` | histogram | 每次 `Wait` 的实际等待时长（秒；ctx 取消截断按实际经过时长计，跳过睡眠记 0） |
+| `_waits_canceled_total` | counter | `Wait` 的 ctx 已取消或等待中被取消的次数 |
 | `governor: wait engaged (wait went above 0)` | INFO | wait 首次非零（`wait_seconds`、`driver_signal` 归因） |
 | `governor: wait released (wait reached 0)` | INFO | wait 归零 |
 | `governor: wait changed` | DEBUG | 等待变化时记录（from_seconds→to_seconds） |

@@ -164,7 +164,8 @@ func WithClock(clk Clock) Option {
 }
 
 // WithMeter 注入指标 Meter（缺省取全局 MeterProvider，未配置即 noop
-// 静默），不得为 nil。指标无属性 label：枚举拆名、耗时 _seconds（ADR-0001）。
+// 静默），不得为 nil。除 signal_pressure 的 signal 属性外，指标无属性 label：
+// 枚举拆名、耗时 _seconds（ADR-0001）。
 func WithMeter(m metric.Meter) Option {
 	return func(c *config) error {
 		if m == nil {
@@ -189,7 +190,7 @@ func WithLogger(l *slog.Logger) Option {
 }
 
 // WithMetricPrefix 设置指标名前缀（默认 "governor"），不得为空，用于多实例区分
-// （指标无属性 label，前缀是唯一合规的实例级隔离手段）。
+// （指标不设实例级 label，前缀是唯一合规的实例级隔离手段）。
 func WithMetricPrefix(p string) Option {
 	return func(c *config) error {
 		c.prefix = p

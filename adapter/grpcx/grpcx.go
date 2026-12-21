@@ -221,7 +221,7 @@ func WithProbeRatio(r float64) Option {
 	}
 }
 
-// WithMetricPrefix 注入指标前缀函数。指标无属性 label，前缀是唯一合规的实例级
+// WithMetricPrefix 注入指标前缀函数。指标不设实例级 label，前缀是唯一合规的实例级
 // 隔离手段（ADR-0001）；nil 报错；不传时默认 "governor_<target>"（target 中除
 // [a-z0-9_] 外的字符替换为下划线）。不同 target 规整后产生相同前缀时，后创建的
 // target 报错，自定义前缀函数的输出同样参与检测。

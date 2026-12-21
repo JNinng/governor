@@ -607,7 +607,7 @@ import "log/slog"
 g, _ := governor.New(
 	governor.WithSignals(lat),
 	governor.WithLogger(slog.Default()), // 缺省 discard（默认静默）
-	governor.WithMetricPrefix("redis"),  // 多实例区分（指标无属性 label）；默认 "governor"
+	governor.WithMetricPrefix("redis"),  // 多实例区分（指标不设实例级 label）；默认 "governor"
 )
 ```
 
@@ -629,12 +629,23 @@ governor.New(governor.WithSignals(lat))
 `go.opentelemetry.io/otel`（缺省联动用）与 `go.opentelemetry.io/otel/metric`
 （sdk 仅测试断言时需要）。
 
-指标一览（前缀默认 `governor`）：`_pressure`、`_suppression`、`_batch_size`、
-`_wait_seconds`（gauge），`_decisions_allow_total` / `_decisions_drop_total` /
-`_decisions_probe_total`（counter），`_operations_seconds`（histogram）。
+指标一览（前缀默认 `governor`）：
+
+- gauge：`_pressure`（合成压力 S）、`_suppression`（抑制因子 α）、`_signal_pressure`
+  （每信号压力 S，带 `signal` 属性，取值为 `Signal.Name()`）、`_batch_size`、
+  `_wait_seconds`（当前配置等待时长，值不变不更新）
+- counter：`_decisions_allow_total` / `_decisions_drop_total` / `_decisions_probe_total`、
+  `_probe_success_total` / `_probe_failure_total`（探测放行后的成败）、
+  `_operations_ignored_total`（被分类器归为 `OutcomeIgnore` 的放行决策）、
+  `_waits_canceled_total`（`Wait` 的 ctx 已取消或等待中被取消）
+- histogram：`_operations_seconds`（实际发往远端的操作耗时）、`_waits_seconds`
+  （每次 `Wait` 的实际等待时长：ctx 取消截断按实际经过时长计，跳过睡眠记 0）
+
 指标名与耗时单位保持 snake_case 口径（`*_total` / `_seconds`）。
-放行决策只计 allow、探测放行只计 probe（互斥不叠加）；`_operations_seconds`
-只统计实际发往远端的操作耗时，被 `OutcomeIgnore` 分类（如调用方取消）的不计入。
+放行决策只计 allow、探测放行只计 probe（互斥不叠加）。被 `OutcomeIgnore` 分类
+（如调用方取消）的放行决策计入 `_operations_ignored_total`、不计入
+`_operations_seconds`；放行后业务未调用 `Record` 的决策两者都不出现（两段式靠
+业务自觉，库内无解）。
 
 ## 性能与并发模型
 

@@ -9,6 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 // 执行层：把抑制因子翻译为三种控制动作（丢弃、批次、等待），
@@ -151,6 +154,8 @@ func (g *Governor) Allow() *Decision {
 // Wait 是策略三（延迟执行）：按 T_base × α 休眠后返回反馈令牌。
 // 延迟而不丢弃——没有请求被丢，只是延后发出；不是失败后的退避重试（ADR-0002）。
 // ctx 在调用时已取消/超时的，跳过睡眠直接返回令牌。
+// 每次调用把实际等待时长计入 _waits_seconds（跳过睡眠记 0，取消截断按实际
+// 经过时长计）；ctx 已取消或等待期间被取消时计入 _waits_canceled_total。
 // wait 生效/解除跃迁在此检测：锁内判定归因，锁外记 INFO 跃迁日志并派发
 // OnTransition 回调。跃迁反映等待配置的状态（首次非零/归零），与本次是否
 // 实际发生睡眠无关——ctx 已取消时跳过睡眠，事件照发。
@@ -190,8 +195,15 @@ func (g *Governor) Wait(ctx context.Context) *Decision {
 		g.logWaitTransition(ctx, tr, alpha)
 		g.fireTransition(tr)
 	}
+	var slept time.Duration
 	if ctx.Err() == nil {
+		started := cfg.clock.Now()
 		cfg.clock.Sleep(ctx, wait)
+		slept = cfg.clock.Now().Sub(started)
+	}
+	g.metrics.waitsSeconds.Record(ctx, seconds(slept))
+	if ctx.Err() != nil {
+		g.metrics.waitsCanceled.Add(ctx, 1)
 	}
 	return g.newDecision(true, false)
 }
@@ -284,6 +296,18 @@ func (d *Decision) Record(err error) {
 	if outcome != OutcomeIgnore {
 		d.g.metrics.opSeconds.Record(context.Background(), seconds(took))
 	}
+	switch outcome {
+	case OutcomeSuccess:
+		if d.probe {
+			d.g.metrics.probeSuccess.Add(context.Background(), 1)
+		}
+	case OutcomeFailure:
+		if d.probe {
+			d.g.metrics.probeFailure.Add(context.Background(), 1)
+		}
+	case OutcomeIgnore:
+		d.g.metrics.opIgnored.Add(context.Background(), 1)
+	}
 
 	g := d.g
 	g.mu.Lock()
@@ -356,7 +380,18 @@ func (g *Governor) dominantLocked(now time.Time) (name string, pressure float64)
 // Kind 判定沿用既有 switch 优先级：α 从 <0.5 直接越过 0.9 时只记
 // suppression_started。
 func (g *Governor) recomputeLocked(now time.Time) (Transition, bool) {
-	s := g.pressureLocked(now)
+	var s, driverP float64
+	var driver string
+	for _, sig := range g.signals {
+		p := sig.Pressure(now)
+		g.metrics.signalPressure.Record(context.Background(), p,
+			metric.WithAttributes(attribute.String("signal", sig.Name())))
+		if p > s {
+			s = p
+			driver = sig.Name()
+			driverP = p
+		}
+	}
 	a := SuppressionFactor(s, g.cfg.Load().c)
 	prev := g.alpha
 	g.alpha = a
@@ -364,7 +399,6 @@ func (g *Governor) recomputeLocked(now time.Time) (Transition, bool) {
 	g.metrics.pressure.Record(context.Background(), s)
 	g.metrics.suppression.Record(context.Background(), a)
 
-	driver, driverP := g.dominantLocked(now)
 	var kind TransitionKind
 	switch {
 	case prev <= 0.5 && a > 0.5:
